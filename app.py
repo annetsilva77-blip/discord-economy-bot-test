@@ -380,10 +380,29 @@ bot = commands.Bot(command_prefix="!", intents=intents)
 async def on_ready():
     print(f"Logged in as {bot.user} (ID: {bot.user.id})")
     try:
+        # Global sync makes commands available across servers (may take time to update).
         synced = await bot.tree.sync()
-        print(f"Synced {len(synced)} slash commands.")
+        print(f"Synced {len(synced)} global slash commands.")
+
+        # Copy and sync commands to each connected server for faster updates.
+        for guild in bot.guilds:
+            bot.tree.copy_global_to(guild=guild)
+            await bot.tree.sync(guild=guild)
+        print(f"Synced commands instantly to {len(bot.guilds)} server(s).")
     except Exception as e:
         print(f"Failed to sync commands: {e}")
+
+
+@bot.command(name="sync")
+async def sync_commands(ctx: commands.Context):
+    if not is_owner(ctx.author.id):
+        return
+    if ctx.guild is None:
+        await ctx.send("Use this command inside a server.")
+        return
+    bot.tree.copy_global_to(guild=ctx.guild)
+    synced = await bot.tree.sync(guild=ctx.guild)
+    await ctx.send(f"⚡ Instantly synced **{len(synced)}** slash commands to this server!")
 
 
 # ==================== FISHING COMMANDS ====================
@@ -411,8 +430,8 @@ async def fish(interaction: discord.Interaction):
     embed = discord.Embed(
         title="🎣 Fishing Trip",
         description=(
-            f"You cast your line into the water and caught a {caught['emoji']} **{caught['name']}**!\\n"
-            f"💰 Estimated Value: **`${caught['value']}`**\\n\\n"
+            f"You cast your line into the water and caught a {caught['emoji']} **{caught['name']}**!\n"
+            f"💰 Estimated Value: **`${caught['value']}`**\n\n"
             "*Use `/sellfish` to sell your catch for cash!*"
         ),
         color=0x1ABC9C
@@ -450,8 +469,8 @@ async def sellfish(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title="💰 Fish Market",
-        description="\\n".join(summary_lines) +
-                    f"\\n\\n**Total Earned:** `${total_earned}` added to your wallet!",
+        description="\n".join(summary_lines) +
+                    f"\n\n**Total Earned:** `${total_earned}` added to your wallet!",
         color=0x2ECC71
     )
     await interaction.response.send_message(embed=embed)
@@ -465,7 +484,7 @@ async def balance(interaction: discord.Interaction, member: discord.Member = Non
     if is_owner(target.id):
         embed = discord.Embed(
             title=f"💳 {target.display_name}'s Balance",
-            description="💵 **Wallet:** `∞`\\n🏦 **Bank:** `∞`",
+            description="💵 **Wallet:** `∞`\n🏦 **Bank:** `∞`",
             color=0xF1C40F
         )
         await interaction.response.send_message(embed=embed)
@@ -475,7 +494,7 @@ async def balance(interaction: discord.Interaction, member: discord.Member = Non
     embed = discord.Embed(
         title=f"💳 {target.display_name}'s Balance",
         description=(
-            f"💵 **Wallet:** `${profile.get('wallet', 0):,}`\\n"
+            f"💵 **Wallet:** `${profile.get('wallet', 0):,}`\n"
             f"🏦 **Bank:** `${profile.get('bank', 0):,}`"
         ),
         color=0x3498DB
@@ -525,7 +544,7 @@ async def lb(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title="🏆 Richest Members Leaderboard",
-        description="\\n".join(lines),
+        description="\n".join(lines),
         color=0xF1C40F
     )
     await interaction.followup.send(embed=embed)
@@ -554,7 +573,7 @@ async def work(interaction: discord.Interaction):
     update_work_timestamp(user_id)
     embed = discord.Embed(
         title=f"💼 Shift Complete ({job_name.title()})",
-        description=f"{job_info['description']}\\n\\nYou earned **`${earnings}`**!",
+        description=f"{job_info['description']}\n\nYou earned **`${earnings}`**!",
         color=0x2ECC71
     )
     await interaction.response.send_message(embed=embed)
@@ -625,7 +644,7 @@ async def inventory(interaction: discord.Interaction):
 
     embed = discord.Embed(
         title=f"🎒 {interaction.user.display_name}'s Inventory",
-        description="\\n".join(lines),
+        description="\n".join(lines),
         color=0x9B59B6
     )
     await interaction.response.send_message(embed=embed)
@@ -641,7 +660,7 @@ async def shop(interaction: discord.Interaction):
     lines = [f"**{item['name']}** — `${int(item['price']):,}`" for item in items]
     embed = discord.Embed(
         title="🏪 Item & Car Shop",
-        description="\\n".join(lines),
+        description="\n".join(lines),
         color=0xE67E22
     )
     await interaction.response.send_message(embed=embed)
