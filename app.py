@@ -1,15 +1,12 @@
 import os
 import random
 import threading
-import asyncio
 import time
-import requests
 import discord
 
 from discord import app_commands
 from discord.ext import commands
-from flask import Flask, render_template, request, redirect, url_for, jsonify
-from werkzeug.utils import secure_filename
+from flask import Flask, render_template, render_template_string, request, redirect, url_for, jsonify
 from supabase import create_client, Client
 
 OWNER_ID = 1327939431608483895
@@ -25,8 +22,6 @@ if not SUPABASE_URL or not SUPABASE_KEY:
     raise RuntimeError("Missing SUPABASE_URL or SUPABASE_KEY in Render Environment Variables.")
 
 supabase: Client = create_client(SUPABASE_URL, SUPABASE_KEY)
-
-ALLOWED_EXTENSIONS = {"png", "jpg", "jpeg", "gif", "webp"}
 
 JOBS_LIST = {
     "beggar": {
@@ -122,6 +117,15 @@ CAR_CATALOG = {
     }
 }
 
+FISH_CATALOG = [
+    {"name": "Old Boot", "emoji": "🥾", "value": 5, "weight": 20},
+    {"name": "Sardine", "emoji": "🐟", "value": 25, "weight": 35},
+    {"name": "Clownfish", "emoji": "🐠", "value": 60, "weight": 25},
+    {"name": "Pufferfish", "emoji": "🐡", "value": 120, "weight": 12},
+    {"name": "Shark", "emoji": "🦈", "value": 350, "weight": 6},
+    {"name": "Golden Whale", "emoji": "🐋", "value": 1000, "weight": 2},
+]
+
 app = Flask(__name__)
 
 @app.after_request
@@ -133,9 +137,7 @@ def allow_discord_iframe(response):
     return response
 
 
-RACE_ROOMS = {}
-OPEN_WORLD_PLAYERS = {}
-ROOMS_LOCK = threading.RLock()
+FISH_COOLDOWNS = {}
 
 
 def is_owner(user_id) -> bool:
@@ -232,6 +234,18 @@ def add_to_inventory(user_id, item_name):
     }).eq("user_id", str(user_id)).execute()
 
 
+def remove_items_from_inventory(user_id, items_to_remove: list):
+    profile = get_profile(user_id)
+    inventory = list(profile.get("inventory") or [])
+    for item in items_to_remove:
+        if item in inventory:
+            inventory.remove(item)
+
+    supabase.table("users").update({
+        "inventory": inventory
+    }).eq("user_id", str(user_id)).execute()
+
+
 def set_user_job(user_id, job_name):
     get_profile(user_id)
     supabase.table("users").update({
@@ -248,21 +262,10 @@ def update_work_timestamp(user_id):
 
 def get_shop_items():
     res = supabase.table("shop").select("*").execute()
-    items = res.data or []
-    return [item for item in items if item.get("name") != "__RACE_BG__"]
+    return res.data or []
 
 
-def get_race_background_url():
-    try:
-        res = supabase.table("shop").select("*").eq("name", "__RACE_BG__").execute()
-        if res.data and res.data[0].get("image_url"):
-            return res.data[0]["image_url"]
-    except Exception:
-        pass
-    return ""
-
-
-def build_car_card_embed(car: dict, image_url: str = ""):
+def build_car_card_embed(car: dict):
     def bar(value, max_value):
         filled = max(1, min(10, round((value / max_value) * 10)))
         return "🟪" * filled + "⬛" * (10 - filled)
@@ -279,687 +282,439 @@ def build_car_card_embed(car: dict, image_url: str = ""):
         f"🛑 **BRAKING:** `{car['braking']}/100`\n{bar(car['braking'], 100)}\n\n"
         f"🐎 **HORSEPOWER:** `{car['hp']} HP`  |  ⚙️ **DRIVETRAIN:** `{car['drivetrain']}`  |  ⚖️ **WEIGHT:** `{car['weight']} KG`"
     )
-    if image_url:
-        embed.set_thumbnail(url=image_url)
     return embed
 
+
+# ==================== WEBSITE & SHOP MANAGER ====================
+
+DASHBOARD_HTML = """
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Bot Shop Manager</title>
+    <style>
+        body { font-family: system-ui, sans-serif; background: #1e1f22; color: #f2f3f5; max-width: 720px; margin: 40px auto; padding: 0 20px; }
+        h1, h2 { color: #fff; }
+        .card { background: #2b2d31; padding: 20px; border-radius: 10px; margin-bottom: 24px; }
+        form.add-form { display: flex; gap: 10px; flex-wrap: wrap; }
+        input { flex: 1; min-width: 160px; padding: 10px 12px; border-radius: 6px; border: 1px solid #3f4147; background: #1e1f22; color: #fff; font-size: 15px; }
+        button { padding: 10px 18px; border: 0; border-radius: 6px; font-weight: 600; cursor: pointer; }
+        .btn-add { background: #5865f2; color: white; }
+        .btn-remove { background: #da373c; color: white; }
+        .item-row { display: flex; justify-content: space-between; align-items: center; padding: 12px 0; border-bottom: 1px solid #3f4147; }
+        .item-price { color: #2ecc71; font-weight: bold; margin-left: 8px; }
+    </style>
+</head>
+<body>
+    <h1>🛒 Discord Shop Manager</h1>
+    <div class="card">
+        <h2>Add New Shop Item</h2>
+        <form class="add-form" method="POST" action="/">
+            <input type="hidden" name="action" value="add">
+            <input type="text" name="name" placeholder="Item Name (e.g. BMW M4)" required>
+            <input type="number" name="price" placeholder="Price" min="1" required>
+            <button class="btn-add" type="submit">Add Item</button>
+        </form>
+    </div>
+    <div class="card">
+        <h2>Current Shop Items ({{ items|length }})</h2>
+        {% if items %}
+            {% for item in items %}
+            <div class="item-row">
+                <div><strong>{{ item.name }}</strong><span class="item-price">${{ "{:,}".format(item.price|int) }}</span></div>
+                <form method="POST" action="/">
+                    <input type="hidden" name="action" value="remove">
+                    <input type="hidden" name="item_name" value="{{ item.name }}">
+                    <button class="btn-remove" type="submit">Remove</button>
+                </form>
+            </div>
+            {% endfor %}
+        {% else %}
+            <p>No items currently in the shop.</p>
+        {% endif %}
+    </div>
+</body>
+</html>
+"""
 
 @app.route("/", methods=["GET", "POST"])
 def index():
     if request.method == "GET" and request.args.get("frame_id"):
-        return render_template(
-            "activity.html",
-            client_id=DISCORD_CLIENT_ID,
-            room_id=request.args.get("channel_id", "global"),
-            bet="0",
-            bg_url=get_race_background_url()
-        )
+        return render_template("activity.html", client_id=DISCORD_CLIENT_ID)
 
     if request.method == "POST":
-        form_type = request.form.get("form_type", "item")
-
-        if form_type == "background":
-            bg_file = request.files.get("bg_image")
-            bg_link = request.form.get("bg_url", "").strip()
-            final_bg_url = bg_link
-
-            if bg_file and bg_file.filename:
-                safe_name = secure_filename(bg_file.filename)
-                ext = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else ""
-                if ext in ALLOWED_EXTENSIONS:
-                    filename = f"race_bg_{int(time.time())}.{ext}"
-                    file_bytes = bg_file.read()
-                    try:
-                        storage = supabase.storage.from_("shop-images")
-                        storage.upload(
-                            filename,
-                            file_bytes,
-                            {"content-type": bg_file.mimetype}
-                        )
-                        final_bg_url = storage.get_public_url(filename)
-                    except Exception as error:
-                        print(f"Background upload warning: {error}")
-
-            if final_bg_url:
-                supabase.table("shop").upsert({
-                    "name": "__RACE_BG__",
-                    "price": 0,
-                    "image_url": final_bg_url
+        action = request.form.get("action")
+        if action == "add":
+            name = request.form.get("name", "").strip()
+            price = request.form.get("price", "0").strip()
+            if name and price.isdigit() and int(price) > 0:
+                supabase.table("shop").insert({
+                    "name": name,
+                    "price": int(price)
                 }).execute()
-
-            return redirect(url_for("index"))
-
-        name = request.form.get("name", "").strip()
-        price = request.form.get("price", "").strip()
-        image_file = request.files.get("image")
-
-        if not name or not price:
-            return "Please enter an item name and price.", 400
-
-        try:
-            item_price = int(price)
-            if item_price <= 0:
-                return "Price must be greater than zero.", 400
-        except ValueError:
-            return "Invalid price.", 400
-
-        image_url = ""
-        if image_file and image_file.filename:
-            safe_name = secure_filename(image_file.filename)
-            ext = safe_name.rsplit(".", 1)[-1].lower() if "." in safe_name else ""
-            if ext in ALLOWED_EXTENSIONS:
-                filename = f"item_{int(time.time())}{random.randint(1000, 9999)}.{ext}"
-                file_bytes = image_file.read()
-                try:
-                    storage = supabase.storage.from_("shop-images")
-                    storage.upload(
-                        filename,
-                        file_bytes,
-                        {"content-type": image_file.mimetype}
-                    )
-                    image_url = storage.get_public_url(filename)
-                except Exception as error:
-                    print(f"Image upload warning: {error}")
-
-        supabase.table("shop").upsert({
-            "name": name,
-            "price": item_price,
-            "image_url": image_url
-        }).execute()
+        elif action == "remove":
+            item_name = request.form.get("item_name", "").strip()
+            if item_name:
+                supabase.table("shop").delete().eq("name", item_name).execute()
         return redirect(url_for("index"))
 
-    shop_items = get_shop_items()
-    bg_url = get_race_background_url()
-    return render_template("admin.html", shop_items=shop_items, bg_url=bg_url)
+    items = get_shop_items()
+    return render_template_string(DASHBOARD_HTML, items=items)
 
 
-@app.route("/activity")
-def activity():
-    room_id = request.args.get("room", "global")
-    bet = request.args.get("bet", "0")
-    return render_template(
-        "activity.html",
-        client_id=DISCORD_CLIENT_ID,
-        room_id=room_id,
-        bet=bet,
-        bg_url=get_race_background_url()
-    )
+@app.route("/health")
+def health():
+    return jsonify({"status": "ok"}), 200
 
 
-@app.route("/api/token", methods=["POST"])
-def api_token():
-    data = request.get_json(silent=True) or {}
-    code = data.get("code")
-    if not code:
-        return jsonify({"error": "Missing OAuth code"}), 400
+# ==================== DISCORD BOT SETUP ====================
 
-    try:
-        response = requests.post(
-            "https://discord.com/api/oauth2/token",
-            data={
-                "client_id": DISCORD_CLIENT_ID,
-                "client_secret": DISCORD_CLIENT_SECRET,
-                "grant_type": "authorization_code",
-                "code": code
-            },
-            headers={"Content-Type": "application/x-www-form-urlencoded"},
-            timeout=10
-        )
-        return jsonify(response.json()), response.status_code
-    except requests.RequestException:
-        return jsonify({"error": "Could not contact Discord OAuth service"}), 502
-
-
-@app.route("/api/player/<user_id>")
-def api_player(user_id):
-    cars = get_user_cars(user_id)
-    wallet = 999999999 if is_owner(user_id) else get_profile(user_id)["wallet"]
-    return jsonify({
-        "user_id": str(user_id),
-        "wallet": wallet,
-        "is_owner": is_owner(user_id),
-        "cars": cars,
-        "bg_url": get_race_background_url()
-    })
-
-
-@app.route("/api/room/<room_id>/sync", methods=["POST"])
-def api_room_sync(room_id):
-    payload = request.get_json(silent=True) or {}
-    uid = str(payload.get("user_id", ""))
-    username = str(payload.get("username", "Racer"))[:20]
-    car_name = str(payload.get("car_name", "Starter Kart"))
-    progress = float(payload.get("progress", 0.0))
-    speed = int(payload.get("speed", 0))
-    bet = max(0, int(payload.get("bet", 0)))
-    action = payload.get("action", "update")
-    now = time.time()
-
-    with ROOMS_LOCK:
-        room = RACE_ROOMS.setdefault(room_id, {
-            "status": "lobby",
-            "bet": bet,
-            "start_time": 0,
-            "winner": None,
-            "paid": False,
-            "players": {}
-        })
-
-        room["players"] = {
-            key: value for key, value in room["players"].items()
-            if now - value.get("last_seen", 0) < 20
-        }
-
-        if not room["players"]:
-            room["status"] = "lobby"
-            room["winner"] = None
-            room["paid"] = False
-            room["bet"] = bet
-
-        if uid:
-            specs = get_car_specs(car_name) or CAR_CATALOG["starter kart"]
-            player = room["players"].setdefault(uid, {
-                "user_id": uid,
-                "username": username,
-                "car": specs,
-                "progress": 0.0,
-                "speed": 0,
-                "firing": False,
-                "ready": False,
-                "last_seen": now
-            })
-            player["username"] = username
-            player["car"] = specs
-            player["firing"] = bool(payload.get("firing", False))
-            player["last_seen"] = now
-
-            if action == "ready":
-                player["ready"] = not player["ready"]
-            elif action == "start" and len(room["players"]) >= 1:
-                room["status"] = "racing"
-                room["start_time"] = now + 3.0
-                room["winner"] = None
-                room["paid"] = False
-                for current_player in room["players"].values():
-                    current_player["progress"] = 0.0
-                    current_player["speed"] = 0
-            elif action == "reset":
-                room["status"] = "lobby"
-                room["winner"] = None
-                room["paid"] = False
-                for current_player in room["players"].values():
-                    current_player["progress"] = 0.0
-                    current_player["speed"] = 0
-                    current_player["ready"] = False
-
-            if room["status"] == "racing":
-                player["progress"] = max(player["progress"], progress)
-                player["speed"] = speed
-
-                if player["progress"] >= 100.0 and not room["winner"]:
-                    room["winner"] = username
-                    room["status"] = "finished"
-
-                    if not room["paid"] and room["bet"] > 0 and len(room["players"]) >= 2:
-                        room["paid"] = True
-                        wager = room["bet"]
-                        losers = [key for key in room["players"] if key != uid]
-                        pot = wager * len(losers)
-                        update_balance(uid, wallet_change=pot)
-                        for loser_id in losers:
-                            update_balance(loser_id, wallet_change=-wager)
-
-        return jsonify({
-            "room_id": room_id,
-            "status": room["status"],
-            "bet": room["bet"],
-            "countdown": max(0.0, round(room["start_time"] - now, 2)) if room["status"] == "racing" else 0.0,
-            "winner": room["winner"],
-            "players": list(room["players"].values())
-        })
-
-
-@app.route("/api/openworld/<world_id>/sync", methods=["POST"])
-def api_openworld_sync(world_id):
-    payload = request.get_json(silent=True) or {}
-    uid = str(payload.get("user_id", ""))
-    username = str(payload.get("username", "Driver"))[:20]
-    car_name = str(payload.get("car_name", "Starter Kart"))
-    x = float(payload.get("x", 600.0))
-    y = float(payload.get("y", 600.0))
-    angle = float(payload.get("angle", 0.0))
-    speed = float(payload.get("speed", 0.0))
-    firing = bool(payload.get("firing", False))
-    action = payload.get("action", "move")
-    now = time.time()
-
-    with ROOMS_LOCK:
-        world = OPEN_WORLD_PLAYERS.setdefault(world_id, {
-            "players": {},
-            "street_race": {
-                "active": False,
-                "start_time": 0,
-                "checkpoint_x": 1650,
-                "checkpoint_y": 350,
-                "winner": ""
-            }
-        })
-
-        world["players"] = {
-            key: value for key, value in world["players"].items()
-            if now - value.get("last_seen", 0) < 12
-        }
-
-        if uid:
-            specs = get_car_specs(car_name) or CAR_CATALOG["starter kart"]
-            world["players"][uid] = {
-                "user_id": uid,
-                "username": username,
-                "car": specs,
-                "x": x,
-                "y": y,
-                "angle": angle,
-                "speed": speed,
-                "firing": firing,
-                "last_seen": now
-            }
-
-        street_race = world["street_race"]
-
-        if action == "start_street_race":
-            street_race["active"] = True
-            street_race["start_time"] = now + 3.0
-            street_race["winner"] = ""
-            street_race["checkpoint_x"] = 1750 if x < 1000 else 250
-            street_race["checkpoint_y"] = 1450 if y < 900 else 300
-        elif action == "win_street_race" and street_race["active"] and not street_race["winner"]:
-            street_race["winner"] = username
-            street_race["active"] = False
-
-        return jsonify({
-            "players": list(world["players"].values()),
-            "street_race": {
-                "active": street_race["active"],
-                "countdown": max(0.0, round(street_race["start_time"] - now, 2)) if street_race["active"] else 0.0,
-                "checkpoint_x": street_race["checkpoint_x"],
-                "checkpoint_y": street_race["checkpoint_y"],
-                "winner": street_race["winner"]
-            }
-        })
-
-
-class EconomyBot(commands.Bot):
-    def __init__(self):
-        intents = discord.Intents.default()
-        super().__init__(command_prefix="!", intents=intents)
-
-    async def setup_hook(self):
-        existing_commands = await self.http.get_global_commands(self.application_id)
-        entry_points = [cmd for cmd in existing_commands if cmd.get("type") == 4]
-
-        if entry_points:
-            payload = [cmd.to_dict(self.tree) for cmd in self.tree.get_commands()]
-            payload.extend(entry_points)
-            await self.http.bulk_upsert_global_commands(self.application_id, payload=payload)
-        else:
-            await self.tree.sync()
-
-        print("Slash commands synchronized.")
-
-
-
-bot = EconomyBot()
+intents = discord.Intents.default()
+intents.message_content = True
+bot = commands.Bot(command_prefix="!", intents=intents)
 
 
 @bot.event
 async def on_ready():
-    print(f"Logged in as: {bot.user}")
+    print(f"Logged in as {bot.user} (ID: {bot.user.id})")
+    try:
+        synced = await bot.tree.sync()
+        print(f"Synced {len(synced)} slash commands.")
+    except Exception as e:
+        print(f"Failed to sync commands: {e}")
 
 
-@bot.tree.command(name="addmoney", description="Admin/Owner only: Add coins to a user's wallet.")
-@app_commands.describe(member="The member to give coins to", amount="Amount of coins to add")
-async def addmoney(interaction: discord.Interaction, member: discord.Member, amount: int):
-    if not can_manage_money(interaction):
-        return await interaction.response.send_message(
-            "❌ Only server administrators or the bot owner can use this command.",
+# ==================== FISHING COMMANDS ====================
+
+@bot.tree.command(name="fish", description="Cast your line and catch a fish (1 min cooldown)")
+async def fish(interaction: discord.Interaction):
+    user_id = interaction.user.id
+    now = time.time()
+    cooldown = 60
+    last_used = FISH_COOLDOWNS.get(user_id, 0)
+
+    if not is_owner(user_id) and now - last_used < cooldown:
+        remaining = int(cooldown - (now - last_used))
+        await interaction.response.send_message(
+            f"⏳ Your line is still tangled! Wait **{remaining}s** before fishing again.",
             ephemeral=True
         )
+        return
 
-    if amount <= 0:
-        return await interaction.response.send_message(
-            "❌ Amount must be greater than zero.",
-            ephemeral=True
-        )
+    FISH_COOLDOWNS[user_id] = now
+    weights = [f["weight"] for f in FISH_CATALOG]
+    caught = random.choices(FISH_CATALOG, weights=weights, k=1)[0]
+    add_to_inventory(user_id, caught["name"])
 
-    if is_owner(member.id):
-        return await interaction.response.send_message(
-            "👑 The bot owner already has ∞ unlimited coins!",
-            ephemeral=True
-        )
-
-    update_balance(member.id, wallet_change=amount)
-    await interaction.response.send_message(
-        f"💸 Added {amount} coins to {member.display_name}'s wallet!"
+    embed = discord.Embed(
+        title="🎣 Fishing Trip",
+        description=(
+            f"You cast your line into the water and caught a {caught['emoji']} **{caught['name']}**!\\n"
+            f"💰 Estimated Value: **`${caught['value']}`**\\n\\n"
+            "*Use `/sellfish` to sell your catch for cash!*"
+        ),
+        color=0x1ABC9C
     )
+    await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="bal", description="Checks your wallet and bank balances.")
-@app_commands.describe(member="The member whose balance you want to check")
-async def bal(interaction: discord.Interaction, member: discord.Member = None):
+@bot.tree.command(name="sellfish", description="Sell all the fish in your inventory for cash")
+async def sellfish(interaction: discord.Interaction):
+    user_id = interaction.user.id
+    profile = get_profile(user_id)
+    inventory = profile.get("inventory") or []
+    price_map = {f["name"]: f["value"] for f in FISH_CATALOG}
+    emoji_map = {f["name"]: f["emoji"] for f in FISH_CATALOG}
+    fish_to_sell = [item for item in inventory if item in price_map]
+
+    if not fish_to_sell:
+        await interaction.response.send_message(
+            "🪣 You don't have any fish in your inventory to sell! Use `/fish` first.",
+            ephemeral=True
+        )
+        return
+
+    total_earned = sum(price_map[name] for name in fish_to_sell)
+    remove_items_from_inventory(user_id, fish_to_sell)
+    update_balance(user_id, wallet_change=total_earned)
+
+    summary_lines = []
+    for fish_name in sorted(set(fish_to_sell)):
+        count = fish_to_sell.count(fish_name)
+        subtotal = count * price_map[fish_name]
+        summary_lines.append(
+            f"{emoji_map[fish_name]} **{count}x {fish_name}** — `${subtotal}`"
+        )
+
+    embed = discord.Embed(
+        title="💰 Fish Market",
+        description="\\n".join(summary_lines) +
+                    f"\\n\\n**Total Earned:** `${total_earned}` added to your wallet!",
+        color=0x2ECC71
+    )
+    await interaction.response.send_message(embed=embed)
+
+
+# ==================== ECONOMY & LEADERBOARD COMMANDS ====================
+
+@bot.tree.command(name="balance", description="Check your wallet and bank balance")
+async def balance(interaction: discord.Interaction, member: discord.Member = None):
     target = member or interaction.user
-
     if is_owner(target.id):
         embed = discord.Embed(
-            title=f"👑 {target.name}'s Financial Portfolio (OWNER)",
-            color=discord.Color.gold()
+            title=f"💳 {target.display_name}'s Balance",
+            description="💵 **Wallet:** `∞`\\n🏦 **Bank:** `∞`",
+            color=0xF1C40F
         )
-        embed.add_field(name="👛 Wallet", value="∞ Unlimited coins")
-        embed.add_field(name="🏛️ Bank", value="∞ Unlimited coins")
-        embed.add_field(name="📊 Net Worth", value="∞ Unlimited coins", inline=False)
-        return await interaction.response.send_message(embed=embed)
+        await interaction.response.send_message(embed=embed)
+        return
 
     profile = get_profile(target.id)
     embed = discord.Embed(
-        title=f"🏦 {target.name}'s Financial Portfolio",
-        color=discord.Color.gold()
-    )
-    embed.add_field(name="👛 Wallet", value=f"{profile['wallet']} coins")
-    embed.add_field(name="🏛️ Bank", value=f"{profile['bank']} coins")
-    embed.add_field(
-        name="📊 Net Worth",
-        value=f"{profile['wallet'] + profile['bank']} coins",
-        inline=False
+        title=f"💳 {target.display_name}'s Balance",
+        description=(
+            f"💵 **Wallet:** `${profile.get('wallet', 0):,}`\\n"
+            f"🏦 **Bank:** `${profile.get('bank', 0):,}`"
+        ),
+        color=0x3498DB
     )
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="deposit", description="Deposits coins into your bank.")
-@app_commands.describe(amount="Amount of coins to deposit, or all")
-async def deposit(interaction: discord.Interaction, amount: str):
-    if is_owner(interaction.user.id):
-        return await interaction.response.send_message(
-            "👑 As the bot owner, you already have ∞ unlimited coins in both your wallet and bank!"
-        )
+@bot.tree.command(name="lb", description="Show the richest members leaderboard")
+async def lb(interaction: discord.Interaction):
+    await interaction.response.defer()
+    res = supabase.table("users").select("user_id, wallet, bank").execute()
+    users = res.data or []
+    leaderboard_data = []
 
-    profile = get_profile(interaction.user.id)
-    wallet = profile["wallet"]
+    for user_row in users:
+        uid = user_row.get("user_id")
+        if not uid or is_owner(uid):
+            continue
+        total = int(user_row.get("wallet") or 0) + int(user_row.get("bank") or 0)
+        leaderboard_data.append((int(uid), total))
 
-    if amount.lower() == "all":
-        target_amount = wallet
-    else:
-        try:
-            target_amount = int(amount)
-        except ValueError:
-            return await interaction.response.send_message(
-                "❌ Enter a valid number or 'all'.",
-                ephemeral=True
-            )
+    leaderboard_data.sort(key=lambda row: row[1], reverse=True)
+    top_users = leaderboard_data[:10]
+    if not top_users:
+        await interaction.followup.send("📉 No users found on the leaderboard yet.")
+        return
 
-    if target_amount <= 0 or target_amount > wallet:
-        return await interaction.response.send_message("❌ Invalid deposit amount.", ephemeral=True)
+    medals = {1: "🥇", 2: "🥈", 3: "🥉"}
+    lines = []
+    for pos, (uid, total) in enumerate(top_users, start=1):
+        name = None
+        if interaction.guild:
+            member_obj = interaction.guild.get_member(uid)
+            if member_obj:
+                name = member_obj.display_name
+        if not name:
+            user_obj = bot.get_user(uid)
+            if not user_obj:
+                try:
+                    user_obj = await bot.fetch_user(uid)
+                except Exception:
+                    user_obj = None
+            name = user_obj.display_name if user_obj else f"User ({uid})"
 
-    update_balance(
-        interaction.user.id,
-        wallet_change=-target_amount,
-        bank_change=target_amount
+        rank_badge = medals.get(pos, f"**#{pos}**")
+        lines.append(f"{rank_badge} **{name}** — **`${total:,}`**")
+
+    embed = discord.Embed(
+        title="🏆 Richest Members Leaderboard",
+        description="\\n".join(lines),
+        color=0xF1C40F
     )
-    await interaction.response.send_message(f"📥 Deposited {target_amount} coins into your bank!")
+    await interaction.followup.send(embed=embed)
 
 
-@bot.tree.command(name="withdraw", description="Withdraws coins from your bank.")
-@app_commands.describe(amount="Amount of coins to withdraw, or all")
-async def withdraw(interaction: discord.Interaction, amount: str):
-    if is_owner(interaction.user.id):
-        return await interaction.response.send_message(
-            "👑 As the bot owner, you already have ∞ unlimited coins in your wallet!"
-        )
-
-    profile = get_profile(interaction.user.id)
-    bank = profile["bank"]
-
-    if amount.lower() == "all":
-        target_amount = bank
-    else:
-        try:
-            target_amount = int(amount)
-        except ValueError:
-            return await interaction.response.send_message(
-                "❌ Enter a valid number or 'all'.",
-                ephemeral=True
-            )
-
-    if target_amount <= 0 or target_amount > bank:
-        return await interaction.response.send_message("❌ Invalid withdrawal amount.", ephemeral=True)
-
-    update_balance(
-        interaction.user.id,
-        wallet_change=target_amount,
-        bank_change=-target_amount
-    )
-    await interaction.response.send_message(f"📤 Withdrew {target_amount} coins from your bank!")
-
-
-@bot.tree.command(name="work", description="Work your current job to earn coins.")
+@bot.tree.command(name="work", description="Work your current job to earn money")
 async def work(interaction: discord.Interaction):
-    profile = get_profile(interaction.user.id)
-    job_key = profile["job"]
-    job_info = JOBS_LIST[job_key]
+    user_id = interaction.user.id
+    profile = get_profile(user_id)
+    job_name = profile.get("job", "beggar")
+    job_info = JOBS_LIST[job_name]
     now = int(time.time())
-    elapsed = now - profile["last_work"]
+    last_work = int(profile.get("last_work", 0))
+    cooldown = job_info["cooldown"]
 
-    if elapsed < job_info["cooldown"] and not is_owner(interaction.user.id):
-        remaining = job_info["cooldown"] - elapsed
-        return await interaction.response.send_message(
-            f"⏳ You are tired! Wait {remaining} seconds before working again.",
+    if not is_owner(user_id) and now - last_work < cooldown:
+        remaining = cooldown - (now - last_work)
+        await interaction.response.send_message(
+            f"⏳ You are tired! Wait **{remaining}s** before working as a **{job_name}** again.",
             ephemeral=True
         )
+        return
 
     earnings = random.randint(job_info["salary_min"], job_info["salary_max"])
-    update_balance(interaction.user.id, wallet_change=earnings)
-    update_work_timestamp(interaction.user.id)
+    update_balance(user_id, wallet_change=earnings)
+    update_work_timestamp(user_id)
+    embed = discord.Embed(
+        title=f"💼 Shift Complete ({job_name.title()})",
+        description=f"{job_info['description']}\\n\\nYou earned **`${earnings}`**!",
+        color=0x2ECC71
+    )
+    await interaction.response.send_message(embed=embed)
 
-    if is_owner(interaction.user.id):
-        return await interaction.response.send_message(
-            f"💼 You worked as a {job_key.title()}! (Balance remains ∞ Unlimited)"
-        )
 
+@bot.tree.command(name="job", description="Choose a job")
+@app_commands.choices(role=[
+    app_commands.Choice(name="Beggar ($10-$40 | 30s)", value="beggar"),
+    app_commands.Choice(name="Gamer ($50-$150 | 60s)", value="gamer"),
+    app_commands.Choice(name="Developer ($150-$450 | 120s)", value="developer"),
+])
+async def job(interaction: discord.Interaction, role: app_commands.Choice[str]):
+    set_user_job(interaction.user.id, role.value)
     await interaction.response.send_message(
-        f"💼 You worked as a {job_key.title()} and earned {earnings} coins!"
+        f"✅ You are now employed as a **{role.value.title()}**!",
+        ephemeral=True
     )
 
 
-@bot.tree.command(name="jobs", description="Lists all available jobs.")
-async def jobs(interaction: discord.Interaction):
-    embed = discord.Embed(title="💼 Available Jobs", color=discord.Color.blue())
+@bot.tree.command(name="deposit", description="Deposit money from your wallet into your bank")
+async def deposit(interaction: discord.Interaction, amount: int):
+    if amount <= 0:
+        await interaction.response.send_message("❌ Enter an amount greater than 0.", ephemeral=True)
+        return
 
-    for name, info in JOBS_LIST.items():
-        desc_text = info["description"] + " (Cooldown: " + str(info["cooldown"]) + "s)"
-        embed.add_field(
-            name=f"{name.title()} ({info['salary_min']}–{info['salary_max']} coins)",
-            value=desc_text,
-            inline=False
+    profile = get_profile(interaction.user.id)
+    if profile.get("wallet", 0) < amount:
+        await interaction.response.send_message(
+            "❌ You don't have enough cash in your wallet.", ephemeral=True
         )
+        return
 
+    update_balance(interaction.user.id, wallet_change=-amount, bank_change=amount)
+    await interaction.response.send_message(f"🏦 Deposited **`${amount:,}`** into your bank!")
+
+
+@bot.tree.command(name="withdraw", description="Withdraw money from your bank to your wallet")
+async def withdraw(interaction: discord.Interaction, amount: int):
+    if amount <= 0:
+        await interaction.response.send_message("❌ Enter an amount greater than 0.", ephemeral=True)
+        return
+
+    profile = get_profile(interaction.user.id)
+    if profile.get("bank", 0) < amount:
+        await interaction.response.send_message(
+            "❌ You don't have enough money in your bank.", ephemeral=True
+        )
+        return
+
+    update_balance(interaction.user.id, wallet_change=amount, bank_change=-amount)
+    await interaction.response.send_message(f"💵 Withdrew **`${amount:,}`** into your wallet!")
+
+
+@bot.tree.command(name="inventory", description="View your items and caught fish")
+async def inventory(interaction: discord.Interaction):
+    profile = get_profile(interaction.user.id)
+    inv = profile.get("inventory") or []
+    if not inv:
+        await interaction.response.send_message("🎒 Your inventory is empty.", ephemeral=True)
+        return
+
+    emoji_map = {fish["name"]: fish["emoji"] for fish in FISH_CATALOG}
+    lines = []
+    for item in sorted(set(inv)):
+        count = inv.count(item)
+        prefix_emoji = emoji_map.get(item, "📦")
+        lines.append(f"{prefix_emoji} **{item}** x{count}")
+
+    embed = discord.Embed(
+        title=f"🎒 {interaction.user.display_name}'s Inventory",
+        description="\\n".join(lines),
+        color=0x9B59B6
+    )
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="apply", description="Apply for a new job.")
-@app_commands.describe(job="Name of the job (beggar, gamer, developer)")
-async def apply(interaction: discord.Interaction, job: str):
-    job_key = job.lower().strip()
-
-    if job_key not in JOBS_LIST:
-        return await interaction.response.send_message(
-            "❌ Invalid job. Choose from: beggar, gamer, developer.",
-            ephemeral=True
-        )
-
-    set_user_job(interaction.user.id, job_key)
-    await interaction.response.send_message(f"✅ You are now employed as a {job_key.title()}!")
-
-
-@bot.tree.command(name="shop", description="View items and cars available in the shop.")
+@bot.tree.command(name="shop", description="View items and cars available to buy")
 async def shop(interaction: discord.Interaction):
     items = get_shop_items()
-
     if not items:
-        return await interaction.response.send_message("🛒 The shop is currently empty!")
+        await interaction.response.send_message("🏪 The shop is currently empty.", ephemeral=True)
+        return
 
-    embed = discord.Embed(title="🛒 Item & Car Dealership", color=discord.Color.green())
-
-    for item in items:
-        specs = get_car_specs(item["name"])
-        if specs:
-            details = f"[{specs['rarity']}] {specs['top_speed']} KM/H • {specs['hp']} HP • Use /buy"
-        else:
-            details = "Use /buy to purchase this item."
-
-        embed.add_field(
-            name=f"{item['name']} — {item['price']} coins",
-            value=details,
-            inline=False
-        )
-
+    lines = [f"**{item['name']}** — `${int(item['price']):,}`" for item in items]
+    embed = discord.Embed(
+        title="🏪 Item & Car Shop",
+        description="\\n".join(lines),
+        color=0xE67E22
+    )
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(name="buy", description="Buy an item or car from the shop.")
-@app_commands.describe(item_name="The exact name of the item you want to buy")
+@bot.tree.command(name="buy", description="Buy an item from the shop")
 async def buy(interaction: discord.Interaction, item_name: str):
     items = get_shop_items()
-    selected = next(
+    match = next(
         (item for item in items if item["name"].lower() == item_name.strip().lower()),
         None
     )
+    if not match:
+        await interaction.response.send_message("❌ Item not found in the shop.", ephemeral=True)
+        return
 
-    if not selected:
-        return await interaction.response.send_message(
-            "❌ That item does not exist in the shop.",
-            ephemeral=True
-        )
-
-    if not is_owner(interaction.user.id):
-        profile = get_profile(interaction.user.id)
-        if profile["wallet"] < selected["price"]:
-            return await interaction.response.send_message(
-                "❌ You don't have enough coins in your wallet to buy this item.",
+    user_id = interaction.user.id
+    price = int(match["price"])
+    if not is_owner(user_id):
+        profile = get_profile(user_id)
+        if profile.get("wallet", 0) < price:
+            await interaction.response.send_message(
+                f"❌ You need **`${price:,}`** in your wallet to buy **{match['name']}**.",
                 ephemeral=True
             )
-        update_balance(interaction.user.id, wallet_change=-selected["price"])
+            return
+        update_balance(user_id, wallet_change=-price)
 
-    add_to_inventory(interaction.user.id, selected["name"])
-    specs = get_car_specs(selected["name"])
-    embed = build_car_card_embed(specs, selected.get("image_url", "")) if specs else None
-
-    if is_owner(interaction.user.id):
-        return await interaction.response.send_message(
-            content=f"👑 You claimed {selected['name']} using your ∞ Unlimited Owner Balance!",
-            embed=embed
-        )
-
+    add_to_inventory(user_id, match["name"])
     await interaction.response.send_message(
-        content=f"🎉 You bought {selected['name']} for {selected['price']} coins!",
-        embed=embed
+        f"🎉 You bought **{match['name']}** for **`${price:,}`**!"
     )
 
 
-@bot.tree.command(name="garage", description="View your owned cars and full spec cards.")
-@app_commands.describe(member="The member whose garage you want to inspect")
-async def garage(interaction: discord.Interaction, member: discord.Member = None):
-    target = member or interaction.user
-    cars = get_user_cars(target.id)
-    embeds = [build_car_card_embed(car) for car in cars[:5]]
-
-    await interaction.response.send_message(
-        content=f"🏎️ {target.display_name}'s Garage ({len(cars)} vehicle(s)):",
-        embeds=embeds
-    )
-
-
-@bot.tree.command(name="inventory", description="View your purchased items and cars.")
-@app_commands.describe(member="The member whose inventory you want to check")
-async def inventory(interaction: discord.Interaction, member: discord.Member = None):
-    target = member or interaction.user
-    profile = get_profile(target.id)
-    inv = profile.get("inventory") or []
-
-    if not inv:
-        return await interaction.response.send_message(
-            f"🎒 {target.name} has no items in their inventory."
-        )
-
-    counts = {}
-    for item in inv:
-        counts[item] = counts.get(item, 0) + 1
-
-    lines = [f"• {name} x{quantity}" for name, quantity in counts.items()]
-    embed = discord.Embed(
-        title=f"🎒 {target.name}'s Inventory",
-        description="\n".join(lines),
-        color=discord.Color.purple()
+@bot.tree.command(name="garage", description="Inspect your owned cars")
+async def garage(interaction: discord.Interaction):
+    cars = get_user_cars(interaction.user.id)
+    embed = build_car_card_embed(cars[0])
+    embed.set_footer(
+        text=f"You own {len(cars)} vehicle(s): " + ", ".join(car["name"] for car in cars)
     )
     await interaction.response.send_message(embed=embed)
 
 
-@bot.tree.command(
-    name="race",
-    description="Open PIXEL-GP 2D Lobby (Solo Race, 2-Player Race, or Open World)!"
-)
-@app_commands.describe(bet="Optional coin wager for 2-Player Race (default 0)")
-async def race(interaction: discord.Interaction, bet: int = 0):
-    if bet < 0:
-        return await interaction.response.send_message("❌ Bet cannot be negative.", ephemeral=True)
+@bot.tree.command(name="givemoney", description="Admin: Give money to a user")
+async def givemoney(interaction: discord.Interaction, member: discord.Member, amount: int):
+    if not can_manage_money(interaction):
+        await interaction.response.send_message(
+            "❌ You do not have permission to use this command.", ephemeral=True
+        )
+        return
+    if amount <= 0:
+        await interaction.response.send_message("❌ Amount must be greater than 0.", ephemeral=True)
+        return
 
-    voice_channel = interaction.user.voice.channel if interaction.user.voice else None
-    room_id = str(voice_channel.id) if voice_channel else f"guild_{interaction.guild_id or 'global'}"
-
-    base_url = RENDER_EXTERNAL_URL or "https://your-app.onrender.com"
-    if not base_url.startswith(("http://", "https://")):
-        base_url = "https://" + base_url
-
-    play_url = (
-        f"{base_url}/activity?room={room_id}&bet={bet}"
-        f"&uid={interaction.user.id}&name={interaction.user.display_name}"
+    update_balance(member.id, wallet_change=amount)
+    await interaction.response.send_message(
+        f"✅ Added **`${amount:,}`** to {member.mention}'s wallet."
     )
 
-    view = discord.ui.View()
-    view.add_item(discord.ui.Button(
-        label="📱 Play on Phone / Browser",
-        url=play_url,
-        style=discord.ButtonStyle.link
-    ))
 
-    embed = discord.Embed(
-        title="🕹️ PIXEL-GP 2D // RACING & OPEN WORLD HUB",
-        description=(
-            "Choose your game mode inside the lobby:\n"
-            "• 1️⃣ Solo Pixel Race: Race 1v1 against an AI bot\n"
-            "• 2️⃣ 2-Player Race: Race head-to-head with another member\n"
-            "• 3️⃣ Multiplayer Open World: Free-roam city with friends + instant street races & exhaust fire!\n\n"
-            "Tap Launch Activity or 📱 Play on Phone / Browser below."
-        ),
-        color=discord.Color.red()
-    )
-
-    try:
-        await interaction.response.launch_activity()
-        await interaction.followup.send(embed=embed, view=view)
-    except Exception:
-        if not interaction.response.is_done():
-            await interaction.response.send_message(embed=embed, view=view)
-        else:
-            await interaction.followup.send(embed=embed, view=view)
-
+# ==================== RUN SERVER & BOT ====================
 
 def run_flask():
     port = int(os.environ.get("PORT", 10000))
-    app.run(host="0.0.0.0", port=port)
+    app.run(host="0.0.0.0", port=port, use_reloader=False)
 
 
 if __name__ == "__main__":
+    flask_thread = threading.Thread(target=run_flask, daemon=True)
+    flask_thread.start()
+
     if not DISCORD_TOKEN:
         raise RuntimeError("Missing DISCORD_TOKEN in Render Environment Variables.")
 
-    flask_thread = threading.Thread(target=run_flask, daemon=True)
-    flask_thread.start()
     bot.run(DISCORD_TOKEN)
